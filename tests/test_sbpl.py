@@ -439,6 +439,30 @@ class ListenerTests(unittest.TestCase):
             server.close()
 
 
+class ModelListTests(unittest.TestCase):
+    def test_list_and_help_name_supported_and_unsupported_models(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["list"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("CG412DT", text)
+        self.assertIn("tested over LAN", text)
+        self.assertIn("CG408TT", text)
+        self.assertIn("same command set, untested", text)
+        self.assertIn("CL408/412e", text)
+        self.assertIn("CG208/212", text)
+        self.assertIn("TG308/312", text)
+
+        help_out = io.StringIO()
+        with redirect_stdout(help_out):
+            with self.assertRaises(SystemExit) as caught:
+                main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("CG412DT", help_out.getvalue())
+        self.assertIn("M8400RVe", help_out.getvalue())
+
+
 class ReadmeTests(unittest.TestCase):
     def test_readme_lists_every_setting_syntax(self) -> None:
         text = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -452,6 +476,13 @@ class ReadmeTests(unittest.TestCase):
             "<ESC>CL",
             "GPL-3.0",
             "not affiliated",
+            "CG412DT",
+            "tested over LAN",
+            "same command set, untested",
+            "CL408/412e",
+            "CG208/212",
+            "TG308/312",
+            "docs/screenshots/main-menu.png",
         ):
             self.assertIn(phrase, text)
 

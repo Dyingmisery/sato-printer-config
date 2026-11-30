@@ -20,6 +20,44 @@ MODELS = {
 }
 BASE_LIMIT = 792
 
+# PN 9001096E assigns product letter L to "CG408/412" only.
+# The CG4 Series Operator Manual names the four models in that group.
+PRODUCT_L = (
+    ("CG412DT", "tested over LAN"),
+    ("CG412TT", "same command set, untested"),
+    ("CG408DT", "same command set, untested"),
+    ("CG408TT", "same command set, untested"),
+)
+
+# Other families in the programming-reference printer table. Not implemented.
+OTHER_PRODUCTS = (
+    ("A", "CL408/412e"),
+    ("B", "CL608/612e"),
+    ("C", "M8400RVe"),
+    ("D", "M5900RVe"),
+    ("E", "M8459/60/85/90Se"),
+    ("F", "CT400/410, D508/D512"),
+    ("G", "M84Pro"),
+    ("H", "M10e"),
+    ("I", "XL400/410e"),
+    ("J", "LM408/412e"),
+    ("K", "CG208/212"),
+    ("M", "TG308/312"),
+)
+
+
+def supported_models_text() -> str:
+    """Text for --help and `list`. Names are the manuals' names."""
+    lines = ["Supported printers, product L in PN 9001096E (CG408/412):"]
+    for name, status in PRODUCT_L:
+        lines.append(f"  {name:<10} {status}")
+    lines.append("  --model cg412 is CG412DT and CG412TT (the default).")
+    lines.append("  --model cg408 is CG408DT and CG408TT.")
+    lines.append("Not supported yet. These are the other families in that printer table:")
+    for letter, name in OTHER_PRODUCTS:
+        lines.append(f"  ({letter})  {name}")
+    return "\n".join(lines)
+
 NETWORK_WARNING = (
     "A wrong value can make the printer unreachable until a Factory Clear / "
     "All Clear. The CG4 operator manual says LAN configuration is initialized "

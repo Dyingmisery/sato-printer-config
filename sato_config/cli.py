@@ -10,9 +10,10 @@ from sato_config import __version__
 from sato_config.commands import (
     MODELS,
     SETTINGS,
+    build_setting,
     danger_message,
     effect_message,
-    build_setting,
+    supported_models_text,
 )
 from sato_config.config import read_config, require_host, resolve
 from sato_config.graphics import (
@@ -64,10 +65,16 @@ def build_parser() -> argparse.ArgumentParser:
             "View and change settings on a SATO CG408/CG412 (product L) over "
             "raw SBPL on TCP port 9100."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=supported_models_text(),
     )
     parser.add_argument("--host", help="printer address. No default.")
     parser.add_argument("--port", type=int, help="TCP port. Default 9100.")
-    parser.add_argument("--model", choices=("cg408", "cg412"), help="default cg412")
+    parser.add_argument(
+        "--model",
+        choices=("cg408", "cg412"),
+        help="cg412 (default) is CG412DT and CG412TT. cg408 is CG408DT and CG408TT.",
+    )
     parser.add_argument("--config", help="config file with host= and port=")
     parser.add_argument("--timeout", type=float, help="seconds. Default 3.")
     parser.add_argument("--dry-run", action="store_true", help="print commands, do not connect")
@@ -234,7 +241,8 @@ def _model_only(args: argparse.Namespace) -> str:
 
 
 def print_catalog() -> None:
-    print("Settings for CG408/CG412 (product L in PN 9001096E)")
+    print(supported_models_text())
+    print("\nSettings for CG408/CG412 (product L in PN 9001096E)")
     category = ""
     for spec in SETTINGS.values():
         if spec.category != category:

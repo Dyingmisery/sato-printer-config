@@ -10,6 +10,59 @@ Corporation. SBPL and the printer names are used only to describe the protocol.
 The buzzer has no set command in PN 9001096E. Change it with SATO's Windows
 All-In-One Tool. Details are in [Buzzer](#buzzer).
 
+## Screens
+
+Dry-run, pointed at the example address 192.168.1.50. The main menu and the
+Network list are a 60-column terminal. The IP preview is 80 columns, with
+the setting name kept at the top and the warning wrapped instead of cut off.
+
+![Main menu](docs/screenshots/main-menu.png)
+
+![Network settings](docs/screenshots/network.png)
+
+![IP address preview](docs/screenshots/ip-preview.png)
+
+## Supported printers
+
+PN 9001096E assigns one product letter, **L**, to **CG408/412**. The CG4
+Series Operator Manual names the four models in that group. This program
+sends the product-L command set. `--model cg412` (the default) is the
+CG412 dot limits, and `--model cg408` is the CG408 dot limits. DT and TT
+of the same resolution share those limits.
+
+| Model | Status |
+| --- | --- |
+| CG412DT | tested over LAN |
+| CG412TT | same command set, untested |
+| CG408DT | same command set, untested |
+| CG408TT | same command set, untested |
+
+The operator manual's cover and specification tables are the source of
+those four names. One procedure heading also reads "CG418 DT", and one
+settings cell reads "CG406TT". Those strings are not on the cover and are
+not in the programming-reference product table, so they are not listed as
+further models.
+
+These other families are in the same programming-reference printer table
+and are not supported yet:
+
+| Letter | Models |
+| --- | --- |
+| A | CL408/412e |
+| B | CL608/612e |
+| C | M8400RVe |
+| D | M5900RVe |
+| E | M8459/60/85/90Se |
+| F | CT400/410, D508/D512 |
+| G | M84Pro |
+| H | M10e |
+| I | XL400/410e |
+| J | LM408/412e |
+| K | CG208/212 |
+| M | TG308/312 |
+
+`sato-config list` and `sato-config --help` print the same two lists.
+
 ## Why this is Python
 
 The program is Python 3 and the standard library, including `curses` for the

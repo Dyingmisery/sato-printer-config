@@ -24,6 +24,133 @@ from sato_config.status import QUERY_HELP, explain, query_bytes
 from sato_config.transport import Client, TransportError
 
 
+def wrap_text(text: str, width: int) -> list[str]:
+    """Wrap body text to ``width`` columns.
+
+    Blank lines stay blank. Ordinary words stay whole. A token longer than
+    the width is split, and a hex dump wraps between bytes so each group
+    stays two digits.
+    """
+    width = max(1, int(width))
+    if text is None:
+        return [""]
+    lines: list[str] = []
+    for raw in str(text).split("\n"):
+        if raw.strip() == "":
+            lines.append("")
+            continue
+        lines.extend(_wrap_line(raw, width))
+    return lines or [""]
+
+
+def _logical_tokens(line: str) -> list[str]:
+    tokens: list[str] = []
+    for part in line.split():
+        if "<ESC>" in part:
+            tokens.extend(_split_esc(part))
+        else:
+            tokens.append(part)
+    return tokens
+
+
+def _split_esc(part: str) -> list[str]:
+    """Break a command stream apart before each ``<ESC>`` marker."""
+    pieces: list[str] = []
+    rest = part
+    while rest:
+        if rest.startswith("<ESC>"):
+            nxt = rest.find("<ESC>", len("<ESC>"))
+            if nxt == -1:
+                pieces.append(rest)
+                break
+            pieces.append(rest[:nxt])
+            rest = rest[nxt:]
+            continue
+        nxt = rest.find("<ESC>")
+        if nxt == -1:
+            pieces.append(rest)
+            break
+        if nxt:
+            pieces.append(rest[:nxt])
+        rest = rest[nxt:]
+    return pieces
+
+
+def _wrap_line(line: str, width: int) -> list[str]:
+    rows: list[str] = []
+    current = ""
+    for token in _logical_tokens(line):
+        pieces = [token[index : index + width] for index in range(0, len(token), width)] or [""]
+        for index, piece in enumerate(pieces):
+            if current == "":
+                current = piece
+                continue
+            if index == 0 and len(current) + 1 + len(piece) <= width:
+                current = current + " " + piece
+                continue
+            rows.append(current)
+            current = piece
+    if current:
+        rows.append(current)
+    return rows or [""]
+
+
+def layout_screen(title: str, body: str, width: int) -> tuple[list[str], list[str]]:
+    """Title lines stay pinned. Body lines are wrapped to the same width."""
+    wrap_width = max(1, int(width))
+    title_lines = wrap_text(title, wrap_width) if title else []
+    body_lines = wrap_text(body, wrap_width) if body else [""]
+    return title_lines, body_lines
+
+
+def _tty_size() -> tuple[int, int] | None:
+    import fcntl
+    import struct
+    import termios
+
+    try:
+        packed = fcntl.ioctl(1, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+    except OSError:
+        return None
+    rows, cols = struct.unpack("HHHH", packed)[:2]
+    if rows <= 0 or cols <= 0:
+        return None
+    return rows, cols
+
+
+def _apply_resize(screen) -> bool:
+    """Apply the tty size when it differs from the curses window.
+
+    ``resizeterm`` can itself raise SIGWINCH. Applying it only when the
+    size changed keeps getch from spinning on a stream of ``-1`` returns.
+    """
+    import curses
+
+    size = _tty_size()
+    if size is None:
+        return False
+    rows, cols = size
+    current = screen.getmaxyx()
+    if current == (rows, cols):
+        return False
+    try:
+        curses.resizeterm(rows, cols)
+    except curses.error:
+        return False
+    if hasattr(curses, "update_lines_cols"):
+        try:
+            curses.update_lines_cols()
+        except curses.error:
+            pass
+    return True
+
+
+def _resize_key(key: int) -> bool:
+    import curses
+
+    return key in (-1, curses.KEY_RESIZE)
+
+
 def run_menu(client: Client) -> None:
     import curses
 
@@ -35,7 +162,13 @@ def run_menu(client: Client) -> None:
 
 def _run(screen, client: Client) -> None:
     import curses
+    import signal
 
+    def _on_winch(_signum, _frame) -> None:
+        # A handler makes the blocked getch return so the screen can re-wrap.
+        return None
+
+    signal.signal(signal.SIGWINCH, _on_winch)
     curses.curs_set(0)
     screen.keypad(True)
     categories = _categories()
@@ -102,21 +235,22 @@ def _edit_setting(screen, client: Client, spec: Spec) -> None:
     if warning:
         parts.append("")
         parts.append(warning)
+    title = spec.title
     if client.dry_run:
         parts.append("")
         parts.append("Dry-run: nothing will be sent.")
-        _show(screen, "\n".join(parts))
+        _show(screen, "\n".join(parts), title=title)
         return
-    if not _confirm(screen, "\n".join(parts)):
-        _show(screen, "Not sent.")
+    if not _confirm(screen, "\n".join(parts), title=title):
+        _show(screen, "Not sent.", title=title)
         return
     try:
         client.send_frames(built.frames, read=False)
     except (TransportError, SBPLError) as exc:
-        _show(screen, f"Not confirmed as delivered.\n\n{exc}")
+        _show(screen, f"Not confirmed as delivered.\n\n{exc}", title=title)
         return
     total = sum(len(item) for item in built.frames)
-    _show(screen, "\n".join(parts + ["", f"Sent {total} bytes."]))
+    _show(screen, "\n".join(parts + ["", f"Sent {total} bytes."]), title=title)
 
 
 def _graphics_menu(screen, client: Client) -> None:
@@ -151,23 +285,25 @@ def _slot_id(screen) -> tuple[int, int] | None:
         return None
 
 
-def _transmit_graphic(screen, client: Client, frame: bytes, note: str, danger: str = "") -> None:
+def _transmit_graphic(screen, client: Client, frame: bytes, note: str, danger: str = "", title: str = "Graphic") -> None:
     parts = [preview(frame), note]
     if danger:
+        parts.append("")
         parts.append(danger_message(danger))
     if client.dry_run:
+        parts.append("")
         parts.append("Dry-run: nothing will be sent.")
-        _show(screen, "\n".join(parts))
+        _show(screen, "\n".join(parts), title=title)
         return
-    if not _confirm(screen, "\n".join(parts)):
-        _show(screen, "Not sent.")
+    if not _confirm(screen, "\n".join(parts), title=title):
+        _show(screen, "Not sent.", title=title)
         return
     try:
         client.send_frames([frame], read=False)
     except (TransportError, SBPLError) as exc:
-        _show(screen, str(exc))
+        _show(screen, str(exc), title=title)
         return
-    _show(screen, "\n".join(parts + [f"Sent {len(frame)} bytes."]))
+    _show(screen, "\n".join(parts + ["", f"Sent {len(frame)} bytes."]), title=title)
 
 
 def _graphic_print_bmp(screen, client: Client) -> None:
@@ -179,7 +315,7 @@ def _graphic_print_bmp(screen, client: Client) -> None:
     except (OSError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note)
+    _transmit_graphic(screen, client, frame, note, title="Print BMP")
 
 
 def _graphic_store_bmp(screen, client: Client) -> None:
@@ -193,7 +329,7 @@ def _graphic_store_bmp(screen, client: Client) -> None:
     except (OSError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note)
+    _transmit_graphic(screen, client, frame, note, title="Store BMP")
 
 
 def _graphic_store_sato_bmp(screen, client: Client) -> None:
@@ -208,7 +344,7 @@ def _graphic_store_sato_bmp(screen, client: Client) -> None:
     except (OSError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note + " " + extra)
+    _transmit_graphic(screen, client, frame, note + " " + extra, title="Store SATO graphic")
 
 
 def _graphic_recall(screen, client: Client) -> None:
@@ -222,7 +358,7 @@ def _graphic_recall(screen, client: Client) -> None:
     except SBPLError as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note)
+    _transmit_graphic(screen, client, frame, note, title="Recall graphic")
 
 
 def _graphic_delete(screen, client: Client) -> None:
@@ -236,7 +372,7 @@ def _graphic_delete(screen, client: Client) -> None:
     except SBPLError as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note, danger="erase")
+    _transmit_graphic(screen, client, frame, note, danger="erase", title="Delete stored item")
 
 
 def _graphic_status(screen, client: Client) -> None:
@@ -248,7 +384,7 @@ def _graphic_status(screen, client: Client) -> None:
     except (ValueError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note)
+    _transmit_graphic(screen, client, frame, note, title="Memory card status")
 
 
 def _graphic_format(screen, client: Client) -> None:
@@ -261,7 +397,7 @@ def _graphic_format(screen, client: Client) -> None:
     except (ValueError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note, danger="erase")
+    _transmit_graphic(screen, client, frame, note, danger="erase", title="Format memory card")
 
 
 def _graphic_char(screen, client: Client) -> None:
@@ -278,7 +414,7 @@ def _graphic_char(screen, client: Client) -> None:
     except (OSError, ValueError, SBPLError) as exc:
         _show(screen, str(exc))
         return
-    _transmit_graphic(screen, client, frame, note)
+    _transmit_graphic(screen, client, frame, note, title="Store character")
 
 
 def _send_file(screen, client: Client) -> None:
@@ -291,20 +427,22 @@ def _send_file(screen, client: Client) -> None:
     except (OSError, SBPLError) as exc:
         _show(screen, str(exc))
         return
+    title = "Send SBPL file"
     parts = [preview(data), "Text files with <ESC> have their line breaks removed."]
     if client.dry_run:
+        parts.append("")
         parts.append("Dry-run: nothing will be sent.")
-        _show(screen, "\n".join(parts))
+        _show(screen, "\n".join(parts), title=title)
         return
-    if not _confirm(screen, "\n".join(parts)):
-        _show(screen, "Not sent.")
+    if not _confirm(screen, "\n".join(parts), title=title):
+        _show(screen, "Not sent.", title=title)
         return
     try:
         client.send_buffer(data, split=True)
     except (TransportError, SBPLError) as exc:
-        _show(screen, str(exc))
+        _show(screen, str(exc), title=title)
         return
-    _show(screen, "\n".join(parts + [f"Sent {len(data)} bytes, one connection per frame."]))
+    _show(screen, "\n".join(parts + ["", f"Sent {len(data)} bytes, one connection per frame."]), title=title)
 
 
 def _read_path(path: str) -> bytes:
@@ -332,7 +470,7 @@ def _run_queries(screen, client: Client, names: list[str]) -> None:
             block.append("Dry-run: not sent.")
             blocks.append("\n".join(block))
             continue
-        if not _confirm(screen, "\n".join(block + ["", "This only reads. Send it?"])):
+        if not _confirm(screen, "\n".join(block + ["", "This only reads. Send it?"]), title=f"Query {name}"):
             blocks.append(f"{name}: not sent")
             continue
         try:
@@ -341,7 +479,7 @@ def _run_queries(screen, client: Client, names: list[str]) -> None:
             blocks.append(f"{name}: {exc}")
             continue
         blocks.append("\n".join(block + ["", explain(name, reply)]))
-    _show(screen, "\n\n".join(blocks))
+    _show(screen, "\n\n".join(blocks), title="Status")
 
 
 def _menu(screen, title: str, labels: list[str]) -> int | None:
@@ -371,6 +509,9 @@ def _menu(screen, title: str, labels: list[str]) -> int | None:
             _add(screen, 2 + row, 0, f"{marker} {label}", width)
         screen.refresh()
         key = screen.getch()
+        if _resize_key(key):
+            _apply_resize(screen)
+            continue
         if key in (ord("q"), ord("b"), curses.KEY_BACKSPACE, 127, curses.KEY_LEFT):
             return None
         if key in (ord("k"), curses.KEY_UP):
@@ -392,12 +533,25 @@ def _prompt(screen, title: str, hint: str) -> str | None:
     curses.echo()
     try:
         height, width = screen.getmaxyx()
+        wrap_width = max(1, width - 1)
+        title_lines = wrap_text(title, wrap_width)
+        hint_lines = wrap_text(hint, wrap_width)
         screen.erase()
-        _add(screen, 0, 0, title, width)
-        _add(screen, 2, 0, hint, width)
-        _add(screen, 4, 0, ">", width)
+        row = 0
+        for line in title_lines:
+            if row >= height - 2:
+                break
+            _add(screen, row, 0, line, width)
+            row += 1
+        for line in hint_lines:
+            if row >= height - 2:
+                break
+            _add(screen, row, 0, line, width)
+            row += 1
+        row = min(row + 1, max(1, height - 2))
+        _add(screen, row, 0, ">", width)
         screen.refresh()
-        raw = screen.getstr(4, 2, max(1, min(180, width - 3)))
+        raw = screen.getstr(row, 2, max(1, min(180, width - 3)))
     finally:
         curses.noecho()
         curses.curs_set(0)
@@ -406,49 +560,76 @@ def _prompt(screen, title: str, hint: str) -> str | None:
     return raw.decode("ascii", "replace").strip()
 
 
-def _confirm(screen, text: str) -> bool:
-    """Scrollable yes/no. A short terminal can move through the warning first."""
-    lines = (text + "\n\ny sends it. n or q cancels.").splitlines() or [""]
+def _viewport(height: int, width: int, title: str, body: str) -> tuple[list[str], list[str], int]:
+    """Return title lines, body lines, and how many body rows fit above the footer."""
+    wrap_width = max(1, width - 1)
+    title_lines, body_lines = layout_screen(title, body, wrap_width)
+    footer_row = max(0, height - 1)
+    max_title = max(0, footer_row - 1)
+    shown_title = title_lines[:max_title]
+    visible = max(0, footer_row - len(shown_title))
+    return shown_title, body_lines, visible
+
+
+def _paint(screen, title_lines: list[str], body_lines: list[str], scroll: int, visible: int, footer: str) -> None:
+    height, width = screen.getmaxyx()
+    screen.erase()
+    for row, line in enumerate(title_lines):
+        _add(screen, row, 0, line, width)
+    top = len(title_lines)
+    for row, line in enumerate(body_lines[scroll : scroll + visible]):
+        _add(screen, top + row, 0, line, width)
+    if height > 0:
+        _add(screen, height - 1, 0, footer, width)
+    screen.refresh()
+
+
+def _confirm(screen, text: str, title: str = "") -> bool:
+    """Scrollable yes/no. The body is wrapped again whenever the terminal resizes."""
+    import curses
+
     scroll = 0
+    body = text + "\n\ny sends it. n or q cancels."
     while True:
         height, width = screen.getmaxyx()
-        screen.erase()
-        visible = max(1, height - 2)
-        for row, line in enumerate(lines[scroll : scroll + visible]):
-            _add(screen, row, 0, line, width)
-        _add(screen, max(0, height - 1), 0, "y send, n cancel, j/k scroll", width)
-        screen.refresh()
+        title_lines, body_lines, visible = _viewport(height, width, title, body)
+        scroll = min(scroll, max(0, len(body_lines) - max(visible, 1)))
+        _paint(screen, title_lines, body_lines, scroll, visible, "y send, n cancel, j/k scroll")
         key = screen.getch()
+        if _resize_key(key):
+            _apply_resize(screen)
+            continue
         if key in (ord("y"), ord("Y")):
             return True
         if key in (ord("n"), ord("N"), ord("q"), ord("b"), 27):
             return False
-        if key == ord("j"):
-            scroll = min(scroll + 1, max(0, len(lines) - visible))
-        elif key == ord("k"):
+        if key in (ord("j"), curses.KEY_DOWN):
+            scroll = min(scroll + 1, max(0, len(body_lines) - max(visible, 1)))
+        elif key in (ord("k"), curses.KEY_UP):
             scroll = max(0, scroll - 1)
 
 
-def _show(screen, text: str, wait: bool = True) -> None:
-    lines = text.splitlines() or [""]
+def _show(screen, text: str, title: str = "", wait: bool = True) -> None:
+    import curses
+
     scroll = 0
     while True:
         height, width = screen.getmaxyx()
-        screen.erase()
-        visible = max(1, height - 2)
-        for row, line in enumerate(lines[scroll : scroll + visible]):
-            _add(screen, row, 0, line, width)
+        title_lines, body_lines, visible = _viewport(height, width, title, text)
+        scroll = min(scroll, max(0, len(body_lines) - max(visible, 1)))
         footer = "j/k scroll, q back" if wait else "y send, other key cancels"
-        _add(screen, height - 1, 0, footer, width)
-        screen.refresh()
+        _paint(screen, title_lines, body_lines, scroll, visible, footer)
         if not wait:
             return
         key = screen.getch()
+        if _resize_key(key):
+            _apply_resize(screen)
+            continue
         if key in (ord("q"), ord("b"), 27):
             return
-        if key in (ord("j"),):
-            scroll = min(scroll + 1, max(0, len(lines) - visible))
-        elif key in (ord("k"),):
+        if key in (ord("j"), curses.KEY_DOWN):
+            scroll = min(scroll + 1, max(0, len(body_lines) - max(visible, 1)))
+        elif key in (ord("k"), curses.KEY_UP):
             scroll = max(0, scroll - 1)
 
 
